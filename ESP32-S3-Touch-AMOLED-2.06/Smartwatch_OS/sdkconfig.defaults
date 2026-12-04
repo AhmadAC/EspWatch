@@ -1,0 +1,11 @@
+# Bluetooth (NimBLE) - needed by main/camera_ble.c
+CONFIG_BT_ENABLED=y
+CONFIG_BT_NIMBLE_ENABLED=y
+CONFIG_BT_NIMBLE_GAP_SERVICE=y
+CONFIG_BT_NIMBLE_GATT_SERVICE=y
+
+# LVGL fonts used directly in main/ui_app.c
+# (lv_font_montserrat_20 at lines ~78/175/227, lv_font_montserrat_32 at ~297)
+CONFIG_LV_FONT_MONTSERRAT_14=y
+CONFIG_LV_FONT_MONTSERRAT_20=y
+CONFIG_LV_FONT_MONTSERRAT_32=y

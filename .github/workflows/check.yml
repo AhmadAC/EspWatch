@@ -85,6 +85,8 @@ jobs:
           CONFIG_BT_NIMBLE_ENABLED=y
           CONFIG_BT_NIMBLE_GAP_SERVICE=y
           CONFIG_BT_NIMBLE_GATT_SERVICE=y
+          CONFIG_LV_FONT_MONTSERRAT_20=y
+          CONFIG_LV_FONT_MONTSERRAT_32=y
           EOF
 
           # Set target chip first to trigger Component Manager downloads.
