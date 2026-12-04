@@ -45,7 +45,7 @@ jobs:
             grep -n -B3 -A8 -E "FAILED:|error:|Error:|overflow|too small|fatal error|undefined reference|CMake Error|Failed to resolve|Could not find|dependency solver|ERROR:" "$LOG" | head -200 || true
             echo "::endgroup::"
             echo "::group::BLE diagnostics"
-            grep -E "^CONFIG_BT_(ENABLED|NIMBLE_ENABLED|NIMBLE_GAP_SERVICE|NIMBLE_GATT_SERVICE)[= ]" sdkconfig 2>/dev/null || echo "(no BT options found in sdkconfig)"
+            grep -E "^CONFIG_BT_(ENABLED|NIMBLE_ENABLED|NIMBLE_GAP_SERVICE)[= ]" sdkconfig 2>/dev/null || echo "(no BT options found in sdkconfig)"
             grep -n -E "camera_ble|REQUIRES" main/CMakeLists.txt 2>/dev/null || true
             find build -name "libbt.a" 2>/dev/null | head -1 | xargs -r nm 2>/dev/null | grep -c "ble_svc_gap_device_name_set" || true
             echo "::endgroup::"
@@ -84,7 +84,6 @@ jobs:
           CONFIG_BT_ENABLED=y
           CONFIG_BT_NIMBLE_ENABLED=y
           CONFIG_BT_NIMBLE_GAP_SERVICE=y
-          CONFIG_BT_NIMBLE_GATT_SERVICE=y
           CONFIG_LV_FONT_MONTSERRAT_20=y
           CONFIG_LV_FONT_MONTSERRAT_32=y
           CONFIG_PARTITION_TABLE_CUSTOM=y
@@ -105,15 +104,50 @@ jobs:
           done
           [ "$ok" = "1" ] || fail_with_summary "idf.py set-target"
 
-          # Fail fast if the options this project needs did not make it into sdkconfig
-          # (sdkconfig.defaults is only read when sdkconfig is generated).
-          echo "::group::Effective sdkconfig options"
-          for opt in CONFIG_PARTITION_TABLE_CUSTOM CONFIG_LV_FONT_MONTSERRAT_20 CONFIG_LV_FONT_MONTSERRAT_32 CONFIG_BT_NIMBLE_GAP_SERVICE CONFIG_ESPTOOLPY_FLASHSIZE_8MB; do
-            if grep -q "^$opt=y" sdkconfig; then echo "ok   $opt"; else echo "MISSING $opt"; MISSING=1; fi
-          done
-          grep -E "^CONFIG_PARTITION_TABLE_(CUSTOM_FILENAME|FILENAME)" sdkconfig || true
-          echo "::endgroup::"
-          [ -z "$MISSING" ] || { echo "::error::Required sdkconfig options missing (see group above)"; exit 1; }
+          echo "workflow-version: cfg-v3 (writes options straight into sdkconfig, then reconfigures)"
+
+          # sdkconfig.defaults is only a first-pass hint: options owned by managed components
+          # (LVGL fonts) and choice symbols can be dropped on the first pass. Write the options
+          # we need straight into the generated sdkconfig (it has priority), then reconfigure.
+          force_cfg() {
+            for kv in "$@"; do
+              key="${kv%%=*}"
+              sed -i "/^\(# \)\?${key}[= ]/d" sdkconfig
+              echo "$kv" >> sdkconfig
+            done
+          }
+          apply_cfg() {
+            sed -i -E '/^CONFIG_PARTITION_TABLE_(SINGLE_APP|SINGLE_APP_LARGE|TWO_OTA|TWO_OTA_LARGE)=y/d' sdkconfig
+            force_cfg CONFIG_PARTITION_TABLE_CUSTOM=y 'CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"' \
+                      CONFIG_ESPTOOLPY_FLASHSIZE_8MB=y CONFIG_LV_FONT_MONTSERRAT_20=y CONFIG_LV_FONT_MONTSERRAT_32=y \
+                      CONFIG_BT_ENABLED=y CONFIG_BT_NIMBLE_ENABLED=y CONFIG_BT_NIMBLE_GAP_SERVICE=y "$@"
+            idf.py reconfigure 2>&1 | tee -a "$LOG" || fail_with_summary "idf.py reconfigure"
+          }
+          check_cfg() {
+            FATAL=0
+            for opt in CONFIG_PARTITION_TABLE_CUSTOM CONFIG_ESPTOOLPY_FLASHSIZE_8MB CONFIG_LV_FONT_MONTSERRAT_20 CONFIG_LV_FONT_MONTSERRAT_32; do
+              if grep -q "^$opt=y" sdkconfig; then echo "cfg ok       $opt"; else echo "cfg MISSING  $opt"; FATAL=1; fi
+            done
+            grep -E "^CONFIG_PARTITION_TABLE_CUSTOM_FILENAME" sdkconfig || { echo "cfg MISSING  partition filename"; FATAL=1; }
+            if grep -q "^CONFIG_BT_NIMBLE_GAP_SERVICE=y" sdkconfig; then GAP_OK=1; else GAP_OK=0; fi
+            echo "cfg GAP_SERVICE ok=$GAP_OK"
+            grep -E "^(# )?CONFIG_(BT_NIMBLE_(GAP_SERVICE|ROLE_PERIPHERAL)|PARTITION_TABLE_|ESPTOOLPY_FLASHSIZE_|LV_FONT_MONTSERRAT_(20|32))" sdkconfig || true
+          }
+          dump_cfg_diag() {
+            echo "---- diagnostics ----"
+            grep -n -B2 -A8 "config BT_NIMBLE_GAP_SERVICE" /opt/esp/idf/components/bt/host/nimble/Kconfig.in 2>/dev/null | head -40 || true
+            ls -la sdkconfig sdkconfig.defaults 2>&1 || true
+          }
+
+          apply_cfg
+          check_cfg
+          if [ "$GAP_OK" = "0" ]; then
+            echo "::warning::GAP service not enabled - enabling NimBLE peripheral role and reconfiguring"
+            apply_cfg CONFIG_BT_NIMBLE_ROLE_PERIPHERAL=y
+            check_cfg
+            [ "$GAP_OK" = "1" ] || { echo "::warning::GAP service still disabled; link may fail on ble_svc_gap_device_name_set"; dump_cfg_diag; }
+          fi
+          if [ "$FATAL" = "1" ]; then dump_cfg_diag; echo "::error::Required sdkconfig options missing (see cfg lines above)"; exit 1; fi
 
           # Record exactly which component versions were resolved (unpinned "*" deps
           # can change between runs and break the build).
