@@ -13,6 +13,7 @@
 #include "freertos/task.h"
 #include <stdio.h>
 #include <stdbool.h>
+#include <string.h>
 #include <stdint.h>
 #include <time.h>
 #include <sys/time.h>
@@ -45,13 +46,18 @@ lv_obj_t * tile_tools;
 
 static lv_obj_t * label_clock_hours;
 static lv_obj_t * label_clock_minutes;
-static lv_obj_t * lbl_battery;
+static lv_obj_t * lbl_battery;     // "100%" text (top-right, on lv_layer_top)
+static lv_obj_t * batt_body;       // battery outline
+static lv_obj_t * batt_fill;       // battery level bar
+static lv_obj_t * batt_tip;        // battery "nub"
 static lv_obj_t * lbl_wifi;
 static lv_obj_t * btn_wifi_toggle;
 static lv_obj_t * lbl_wifi_toggle;
 static lv_obj_t * reboot_overlay = NULL;
 lv_obj_t * canvas = NULL;
 static lv_obj_t * lbl_cam_status = NULL;
+static lv_obj_t * lbl_cam_diag = NULL;   // transport diagnostics under the picture
+static lv_obj_t * lbl_cam_mode = NULL;   // "Mode: ALL" button label
 
 void action_open_clock(lv_event_t * e) {
     lv_obj_set_tile(tv, tile_clock, LV_ANIM_ON);
@@ -102,6 +108,12 @@ static void btn_back_settings_cb(lv_event_t * e) {
 static void btn_back_camera_cb(lv_event_t * e) {
     stop_camera_stream();
     lv_obj_set_tile(tv, tile_launcher, LV_ANIM_ON);
+}
+
+static void btn_cam_mode_cb(lv_event_t * e) {
+    // Cycles ALL -> Wi-Fi raw -> ESP-NOW -> BLE; applied live by the camera task
+    uint8_t m = camera_cycle_transports();
+    if (lbl_cam_mode) lv_label_set_text_fmt(lbl_cam_mode, "Mode: %s", camera_transports_name(m));
 }
 
 static void btn_back_tools_cb(lv_event_t * e) {
@@ -177,6 +189,93 @@ static void btn_capture_cb(lv_event_t * e) {
     save_photo_to_sd();
 }
 
+// ---------------------------------------------------------------------------
+// Battery indicator (top-right corner, visible on every tile)
+// The icon is drawn from plain LVGL rectangles so it never depends on font glyphs.
+// ---------------------------------------------------------------------------
+#define BATT_BODY_W   28
+#define BATT_BODY_H   14
+#define BATT_BORDER   2
+#define BATT_FILL_MAXW (BATT_BODY_W - 2 * BATT_BORDER)
+
+static void create_battery_indicator(void) {
+    lv_obj_t * cont = lv_obj_create(lv_layer_top());
+    lv_obj_remove_style_all(cont);
+    lv_obj_set_size(cont, 110, 26);
+    lv_obj_remove_flag(cont, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);  // never steal touches
+    lv_obj_align(cont, LV_ALIGN_TOP_RIGHT, -26, 16);   // inset for the rounded AMOLED corner
+
+    batt_tip = lv_obj_create(cont);
+    lv_obj_remove_style_all(batt_tip);
+    lv_obj_set_size(batt_tip, 3, 6);
+    lv_obj_set_style_bg_opa(batt_tip, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_color(batt_tip, lv_color_white(), 0);
+    lv_obj_remove_flag(batt_tip, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_align(batt_tip, LV_ALIGN_RIGHT_MID, 0, 0);
+
+    batt_body = lv_obj_create(cont);
+    lv_obj_remove_style_all(batt_body);
+    lv_obj_set_size(batt_body, BATT_BODY_W, BATT_BODY_H);
+    lv_obj_set_style_bg_opa(batt_body, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(batt_body, BATT_BORDER, 0);
+    lv_obj_set_style_border_color(batt_body, lv_color_white(), 0);
+    lv_obj_set_style_radius(batt_body, 3, 0);
+    lv_obj_remove_flag(batt_body, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_align(batt_body, LV_ALIGN_RIGHT_MID, -3, 0);
+
+    batt_fill = lv_obj_create(batt_body);
+    lv_obj_remove_style_all(batt_fill);
+    lv_obj_set_size(batt_fill, 2, BATT_BODY_H - 2 * BATT_BORDER);
+    lv_obj_set_style_bg_opa(batt_fill, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_color(batt_fill, lv_color_white(), 0);
+    lv_obj_set_style_radius(batt_fill, 1, 0);
+    lv_obj_remove_flag(batt_fill, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_align(batt_fill, LV_ALIGN_LEFT_MID, 0, 0);
+
+    lbl_battery = lv_label_create(cont);
+    lv_obj_set_style_text_font(lbl_battery, &lv_font_montserrat_20, 0);
+    lv_obj_set_style_text_color(lbl_battery, lv_color_white(), 0);
+    lv_label_set_text(lbl_battery, "--%");
+    lv_obj_align(lbl_battery, LV_ALIGN_RIGHT_MID, -(3 + BATT_BODY_W + 6), 0);
+}
+
+static void update_battery_indicator(const battery_status_t * st) {
+    if (!lbl_battery) return;
+
+    static int last_pct = -2;          // -2 = nothing drawn yet
+    static int last_state = -1;
+    int pct = st->present ? st->percent : -1;
+    int state = (!st->present) ? (st->vbus_good ? 3 : 4)
+              : (st->charging || st->charge_done) ? 2 : (pct <= 10 ? 1 : 0);
+    if (pct == last_pct && state == last_state) return;   // nothing changed
+    last_pct = pct; last_state = state;
+
+    lv_color_t col;
+    switch (state) {
+        case 2:  col = lv_color_make(0, 220, 90);   break;  // charging / full on USB: green
+        case 1:  col = lv_color_make(255, 50, 50);  break;  // <=10%: red
+        case 3:
+        case 4:  col = lv_color_make(150, 150, 150); break; // no battery: grey
+        default: col = (pct <= 20) ? lv_color_make(255, 170, 0) : lv_color_white(); break;
+    }
+
+    char b[16];
+    if (st->present && pct >= 0)  snprintf(b, sizeof(b), "%d%%", pct);
+    else if (state == 3)          snprintf(b, sizeof(b), "USB");
+    else                          snprintf(b, sizeof(b), "--%%");
+    lv_label_set_text(lbl_battery, b);
+    lv_obj_set_style_text_color(lbl_battery, col, 0);
+
+    int fill_w = (pct <= 0) ? 0 : (BATT_FILL_MAXW * pct) / 100;
+    if (pct > 0 && fill_w < 2) fill_w = 2;
+    lv_obj_set_width(batt_fill, fill_w > 0 ? fill_w : 1);
+    if (fill_w == 0) lv_obj_add_flag(batt_fill, LV_OBJ_FLAG_HIDDEN);
+    else             lv_obj_remove_flag(batt_fill, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_set_style_bg_color(batt_fill, col, 0);
+    lv_obj_set_style_border_color(batt_body, col, 0);
+    lv_obj_set_style_bg_color(batt_tip, col, 0);
+}
+
 static void hardware_poll_timer_cb(lv_timer_t * timer) {
     if (axp2101_check_short_press()) {
         is_screen_on = !is_screen_on;
@@ -214,36 +313,30 @@ static void hardware_poll_timer_cb(lv_timer_t * timer) {
         decrement_reboot_timer();
     }
 
+    // Battery: poll the PMU on a slow cadence (quick re-polls right after boot so
+    // the fuel gauge has settled), then refresh the indicator.
     static battery_tracker_t my_battery = {
         .alpha = 0.05f,
         .filtered_voltage = 0.0f,
         .is_initialized = false
     };
-    static uint32_t battery_poll_ticks = 0;
-    static float battery_voltage = 0.0f;
-    static float battery_percentage = 0.0f;
+    static battery_status_t batt_status = { .percent = -1 };
+    static uint32_t battery_ticks_to_poll = 0;
+    static uint8_t  battery_polls_done = 0;
 
-    if (battery_poll_ticks % 100 == 0) { 
-        battery_update(&my_battery, &battery_voltage, &battery_percentage);
+    if (battery_ticks_to_poll == 0) {
+        battery_status_t fresh;
+        if (battery_poll(&my_battery, &fresh)) batt_status = fresh;
+        update_battery_indicator(&batt_status);
+        battery_ticks_to_poll = (battery_polls_done < 3) ? 20 : 100;   // 1 s, then every 5 s
+        if (battery_polls_done < 255) battery_polls_done++;
     }
-    battery_poll_ticks++;
-
-    if (lbl_battery) {
-        bool present = axp2101_is_battery_present();
-        bool charging = axp2101_is_charging();
-        
-        if (present) { 
-            char b[32]; 
-            snprintf(b, sizeof(b), "%s %.0f%%", charging ? LV_SYMBOL_CHARGE : "Bat:", battery_percentage); 
-            lv_label_set_text(lbl_battery, b); 
-        } else { 
-            lv_label_set_text(lbl_battery, charging ? LV_SYMBOL_CHARGE " USB" : "Bat: --"); 
-        }
-    }
+    battery_ticks_to_poll--;
     
     if (lbl_wifi) lv_label_set_text(lbl_wifi, get_wifi_connected_status() ? LV_SYMBOL_WIFI : "");
 
-    // Check camera connection status to show/hide loading label
+    // Camera tile: connection state, diagnostics, frame rendering.
+    // (reassembly + JPEG decode live in camera_recv.c)
     if (is_camera_connected()) {
         if (lbl_cam_status && !lv_obj_has_flag(lbl_cam_status, LV_OBJ_FLAG_HIDDEN)) {
             lv_obj_add_flag(lbl_cam_status, LV_OBJ_FLAG_HIDDEN);
@@ -261,27 +354,23 @@ static void hardware_poll_timer_cb(lv_timer_t * timer) {
         }
     }
 
-    // Real-Time Camera MJPEG rendering engine (safe main loop update context)
-    if (new_frame_ready && canvas != NULL && is_camera_connected()) {
-        new_frame_ready = false;
-        if (bsp_display_lock(100)) {
-            JDEC jd;
-            jpeg_decode_t dec = {
-                .data = latest_frame_buffer,
-                .len = latest_frame_len,
-                .offset = 0,
-                .out_buf = (canvas_buffer != NULL) ? (uint16_t *)canvas_buffer : NULL,
-                .out_width = CAM_WIDTH
-            };
-            
-            uint8_t *work_buf = malloc(3100);
-            if (work_buf) {
-                if (jd_prepare(&jd, jpg_input_func, work_buf, 3100, &dec) == JDR_OK) {
-                    jd_decomp(&jd, jpg_output_func, 0);
-                    lv_obj_invalidate(canvas);
-                }
-                free(work_buf);
+    if (lbl_cam_diag) {
+        static int cam_diag_div = 0;
+        static char cam_diag_last[384];
+        if (++cam_diag_div >= 10) {                       // ~2x per second, only redraw on change
+            cam_diag_div = 0;
+            const char *d = camera_diag_text();
+            if (strcmp(d, cam_diag_last) != 0) {
+                strncpy(cam_diag_last, d, sizeof(cam_diag_last) - 1);
+                cam_diag_last[sizeof(cam_diag_last) - 1] = '\0';
+                lv_label_set_text(lbl_cam_diag, cam_diag_last);
             }
+        }
+    }
+
+    if (canvas != NULL && new_frame_ready) {
+        if (bsp_display_lock(100)) {
+            if (camera_render_frame()) lv_obj_invalidate(canvas);
             bsp_display_unlock();
         }
     }
@@ -381,10 +470,6 @@ void build_ui(void) {
             lv_obj_add_event_cb(objects.app_tools_icon, action_tools, LV_EVENT_CLICKED, NULL);
         }
 
-        lbl_battery = lv_label_create(tile_launcher);
-        lv_obj_set_style_text_color(lbl_battery, lv_color_white(), 0);
-        lv_obj_align(lbl_battery, LV_ALIGN_TOP_MID, 40, 20);
-        
         lbl_wifi = lv_label_create(tile_launcher);
         lv_obj_set_style_text_color(lbl_wifi, lv_color_white(), 0);
         lv_obj_align(lbl_wifi, LV_ALIGN_TOP_MID, -40, 20);
@@ -435,6 +520,22 @@ void build_ui(void) {
     lv_canvas_set_buffer(canvas, canvas_buffer, CAM_WIDTH, CAM_HEIGHT, LV_COLOR_FORMAT_RGB565);
     lv_obj_align(canvas, LV_ALIGN_CENTER, 0, -40);
 
+    lbl_cam_diag = lv_label_create(tile_camera);
+    lv_obj_set_width(lbl_cam_diag, 380);
+    lv_obj_set_style_text_font(lbl_cam_diag, &lv_font_montserrat_14, 0);
+    lv_obj_set_style_text_color(lbl_cam_diag, lv_color_make(170, 170, 170), 0);
+    lv_obj_set_style_text_align(lbl_cam_diag, LV_TEXT_ALIGN_CENTER, 0);
+    lv_label_set_text(lbl_cam_diag, "");
+    lv_obj_align(lbl_cam_diag, LV_ALIGN_BOTTOM_MID, 0, -80);
+
+    lv_obj_t * btn_cam_mode = lv_button_create(tile_camera);
+    lv_obj_set_size(btn_cam_mode, 200, 40);
+    lv_obj_align(btn_cam_mode, LV_ALIGN_TOP_MID, 0, 42);
+    lbl_cam_mode = lv_label_create(btn_cam_mode);
+    lv_label_set_text_fmt(lbl_cam_mode, "Mode: %s", camera_transports_name(camera_get_transports()));
+    lv_obj_center(lbl_cam_mode);
+    lv_obj_add_event_cb(btn_cam_mode, btn_cam_mode_cb, LV_EVENT_CLICKED, NULL);
+
     lv_obj_t * btn_capture = lv_button_create(tile_camera);
     lv_obj_set_size(btn_capture, 120, 50);
     lv_obj_align(btn_capture, LV_ALIGN_BOTTOM_LEFT, 30, -20);
@@ -466,6 +567,8 @@ void build_ui(void) {
         lv_indev_add_event_cb(indev, indev_event_cb, LV_EVENT_CLICKED, NULL);
     }
 
+    create_battery_indicator();
+
     lv_obj_set_tile(tv, tile_launcher, LV_ANIM_OFF);
     lv_timer_create(hardware_poll_timer_cb, 50, NULL);
-}
+}

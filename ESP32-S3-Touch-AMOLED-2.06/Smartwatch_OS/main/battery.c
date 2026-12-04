@@ -1,19 +1,30 @@
 // File: Smartwatch_OS/main/battery.c
 #include "battery.h"
 #include "esp_log.h"
+#include <stdlib.h>
+#include <math.h>
+#include <string.h>
 
 static const char *TAG = "BATTERY_DRV";
 static i2c_master_dev_handle_t axp_handle = NULL;
 
+// Bounded timeout: the I2C bus is shared with the touch controller and RTC, and
+// this code runs inside the LVGL timer, so never block forever (-1) on it.
+#define AXP_I2C_TIMEOUT_MS 100
+
 static inline bool axp_write(uint8_t reg, uint8_t val) {
     if (!axp_handle) return false;
     uint8_t data[2] = { reg, val };
-    return i2c_master_transmit(axp_handle, data, sizeof(data), -1) == ESP_OK;
+    return i2c_master_transmit(axp_handle, data, sizeof(data), AXP_I2C_TIMEOUT_MS) == ESP_OK;
+}
+
+static inline bool axp_read_bytes(uint8_t reg, uint8_t *buf, size_t len) {
+    if (!axp_handle) return false;
+    return i2c_master_transmit_receive(axp_handle, &reg, 1, buf, len, AXP_I2C_TIMEOUT_MS) == ESP_OK;
 }
 
 static inline bool axp_read(uint8_t reg, uint8_t *val) {
-    if (!axp_handle) return false;
-    return i2c_master_transmit_receive(axp_handle, &reg, 1, val, 1, -1) == ESP_OK;
+    return axp_read_bytes(reg, val, 1);
 }
 
 bool axp2101_init_pmu(i2c_master_bus_handle_t bus) {
@@ -134,36 +145,40 @@ bool axp2101_init_pmu(i2c_master_bus_handle_t bus) {
 }
 
 float axp2101_get_voltage(void) {
-    uint8_t hi = 0, lo = 0;
-    if (!axp_read(0x34, &hi)) return 0.0f; // AXP2101_REG_VBAT_H
-    if (!axp_read(0x35, &lo)) return 0.0f; // AXP2101_REG_VBAT_L
-    
-    // AXP2101 ADC is 14-bit: High 6 bits in 0x34, Low 8 bits in 0x35
-    // Mask 0x3F captures all 6 high bits without dropping data
-    uint16_t raw = ((hi & 0x3F) << 8) | lo;
-    
-    // 1 LSB = 1 mV
+    // Read VBAT_H (0x34) and VBAT_L (0x35) in ONE transaction so the two bytes
+    // always belong to the same ADC conversion (two separate reads can straddle
+    // an update and give a wildly wrong value).
+    uint8_t buf[2] = {0};
+    if (!axp_read_bytes(0x34, buf, 2)) return 0.0f;
+
+    // AXP2101 VBAT ADC is 14-bit: high 6 bits in 0x34, low 8 bits in 0x35. 1 LSB = 1 mV.
+    uint16_t raw = ((buf[0] & 0x3F) << 8) | buf[1];
     return raw / 1000.0f;
 }
 
 bool axp2101_is_battery_present(void) {
     uint8_t status = 0;
-    // Safest method: Check the PMU's dedicated hardware Battery Present bit
+    // PMU STATUS1 (0x00) bit 3: battery present
     if (axp_read(0x00, &status)) {
-        if ((status & 0x08) == 0) { // Bit 3 is 0 if battery is removed
-            return false;
-        }
+        return (status & 0x08) != 0;
     }
-    // Fallback: Make sure voltage isn't 0.0V
-    return axp2101_get_voltage() > 2.0f;
+    return false;
+}
+
+bool axp2101_is_vbus_good(void) {
+    uint8_t status = 0;
+    // PMU STATUS1 (0x00) bit 5: VBUS good (USB / charger attached).
+    // (Bit 4 is the BATFET state, NOT VBUS - the old code checked the wrong bit.)
+    return axp_read(0x00, &status) && (status & 0x20);
 }
 
 bool axp2101_is_charging(void) {
     uint8_t st1 = 0, st2 = 0;
     if (axp_read(0x00, &st1) && axp_read(0x01, &st2)) {
-        bool vbus_present = (st1 & 0x10) != 0; // Bit 4: VBUS_present
-        bool charging_active = ((st2 & 0x60) == 0x20); // Bits 6:5 = 0b01 (Charging)
-        return vbus_present && charging_active;
+        bool vbus_good = (st1 & 0x20) != 0;
+        // PMU STATUS2 (0x01) bits 7:5 = battery current direction: 001 = charging
+        bool charging_active = ((st2 >> 5) & 0x07) == 0x01;
+        return vbus_good && charging_active;
     }
     return false;
 }
@@ -193,42 +208,129 @@ bool axp2101_check_short_press(void) {
     return pressed;
 }
 
-uint8_t axp2101_get_internal_percentage(void) {
+int axp2101_get_gauge_percentage(void) {
     uint8_t soc = 0;
-    if (axp_read(0xA4, &soc)) { // AXP2101_REG_SOC
-        if (soc > 100) return 100;
-        return soc;
+    if (!axp_read(0xA4, &soc)) return -1;   // AXP2101 fuel-gauge SOC register
+    soc &= 0x7F;                            // 7-bit value, 0..100
+    return soc > 100 ? 100 : soc;
+}
+
+uint8_t axp2101_get_internal_percentage(void) {
+    int g = axp2101_get_gauge_percentage();
+    return g < 0 ? 0 : (uint8_t)g;
+}
+
+// ---------------------------------------------------------------------------
+// Voltage -> percentage (resting single-cell Li-ion/LiPo, 4.20 V full).
+// Used to sanity-check the fuel gauge and as a fallback if it misbehaves.
+// ---------------------------------------------------------------------------
+static const struct { float v; uint8_t pct; } lipo_curve[] = {
+    {4.20f, 100}, {4.15f, 95}, {4.11f, 90}, {4.08f, 85}, {4.02f, 80},
+    {3.98f,  75}, {3.95f, 70}, {3.91f, 65}, {3.87f, 60}, {3.85f, 55},
+    {3.84f,  50}, {3.82f, 45}, {3.80f, 40}, {3.79f, 35}, {3.77f, 30},
+    {3.75f,  25}, {3.73f, 20}, {3.71f, 15}, {3.69f, 10}, {3.61f,  5},
+    {3.27f,   0},
+};
+#define CURVE_LEN (sizeof(lipo_curve) / sizeof(lipo_curve[0]))
+
+int battery_voltage_to_percent(float v) {
+    if (v >= lipo_curve[0].v) return 100;
+    if (v <= lipo_curve[CURVE_LEN - 1].v) return 0;
+    for (size_t i = 1; i < CURVE_LEN; i++) {
+        if (v >= lipo_curve[i].v) {
+            float span_v = lipo_curve[i - 1].v - lipo_curve[i].v;
+            float span_p = (float)(lipo_curve[i - 1].pct - lipo_curve[i].pct);
+            float frac = (v - lipo_curve[i].v) / span_v;
+            return (int)(lipo_curve[i].pct + frac * span_p + 0.5f);
+        }
     }
     return 0;
 }
 
-void battery_update(battery_tracker_t *tracker, float *out_voltage, float *out_percentage) {
-    float raw_voltage = axp2101_get_voltage();
-    
-    // Check hardware status to gracefully handle physical disconnection
-    if (!axp2101_is_battery_present() || raw_voltage < 2.0f) {
-        *out_voltage = 0.0f;
-        *out_percentage = 0.0f;
-        ESP_LOGD(TAG, "[BATTERY DEBUG] Hardware indicates battery is absent or dead (%.3fV).", raw_voltage);
-        return;
+// Median of 5 quick voltage reads - rejects the odd bad I2C sample / ADC glitch.
+static float read_voltage_median(void) {
+    float s[5];
+    for (int i = 0; i < 5; i++) s[i] = axp2101_get_voltage();
+    for (int i = 1; i < 5; i++) {
+        float k = s[i]; int j = i - 1;
+        while (j >= 0 && s[j] > k) { s[j + 1] = s[j]; j--; }
+        s[j + 1] = k;
     }
-    
-    // 1. Smooth out voltage spikes & sags using an Exponential Moving Average (EMA)
-    if (!tracker->is_initialized) {
-        tracker->filtered_voltage = raw_voltage;
+    return s[2];
+}
+
+bool battery_poll(battery_tracker_t *tracker, battery_status_t *out) {
+    memset(out, 0, sizeof(*out));
+    out->percent = -1;
+
+    uint8_t st1 = 0, st2 = 0;
+    if (!axp_read(0x00, &st1) || !axp_read(0x01, &st2)) {
+        ESP_LOGW(TAG, "PMU not responding");
+        return false;                       // caller keeps showing the last good value
+    }
+
+    out->present     = (st1 & 0x08) != 0;
+    out->vbus_good   = (st1 & 0x20) != 0;
+    out->charging    = out->vbus_good && (((st2 >> 5) & 0x07) == 0x01);
+    out->charge_done = out->vbus_good && ((st2 & 0x07) == 0x04);
+
+    if (!out->present) {
+        tracker->is_initialized = false;    // re-seed filter when a battery returns
+        return true;                        // valid answer: "no battery"
+    }
+
+    float raw_v = read_voltage_median();
+    if (raw_v < 2.0f) {
+        ESP_LOGW(TAG, "Battery present but ADC read %.3fV - ignoring sample", raw_v);
+        return false;
+    }
+
+    // Smooth voltage with an EMA, but re-seed on big steps (USB plugged/unplugged).
+    if (!tracker->is_initialized || fabsf(raw_v - tracker->filtered_voltage) > 0.15f) {
+        tracker->filtered_voltage = raw_v;
         tracker->is_initialized = true;
     } else {
-        tracker->filtered_voltage = (tracker->alpha * raw_voltage) + 
-                                    ((1.0f - tracker->alpha) * tracker->filtered_voltage);
+        tracker->filtered_voltage = tracker->alpha * raw_v +
+                                    (1.0f - tracker->alpha) * tracker->filtered_voltage;
     }
-    
-    *out_voltage = tracker->filtered_voltage;
-    
-    // 2. ALWAYS use the AXP2101's internal Coulomb Counter (Fuel Gauge)
-    uint8_t soc = axp2101_get_internal_percentage();
-    *out_percentage = (float)soc;
-    
-    // DEBUG: Print to the Serial Monitor every 5 seconds so we can verify the hardware works!
-    ESP_LOGI(TAG, "[BATTERY DEBUG] Raw: %.3fV | Filtered: %.3fV | SOC: %d%% | Charging: %s", 
-             raw_voltage, tracker->filtered_voltage, soc, axp2101_is_charging() ? "YES" : "NO");
+    out->voltage = tracker->filtered_voltage;
+
+    // Voltage-based estimate. While charging the terminal voltage reads high
+    // (charge current x internal resistance), so take a little off.
+    float v_curve = tracker->filtered_voltage;
+    if (out->charging) v_curve -= 0.05f;
+    int soc_volt  = battery_voltage_to_percent(v_curve);
+    int soc_gauge = axp2101_get_gauge_percentage();
+
+    // Trust the AXP2101 coulomb-counter gauge when it agrees with the voltage
+    // estimate; if it is wildly off (uncalibrated / just reset / stuck) fall
+    // back to the voltage curve.
+    int pct = soc_volt;
+    bool used_gauge = false;
+    if (soc_gauge >= 0 && abs(soc_gauge - soc_volt) <= 25) {
+        pct = soc_gauge;
+        used_gauge = true;
+    }
+    if (out->charge_done) pct = 100;        // charger finished: battery is full
+    if (pct < 0) pct = 0;
+    if (pct > 100) pct = 100;
+    out->percent = pct;
+
+    ESP_LOGI(TAG, "V: %.3f (raw %.3f) | gauge: %d%% | curve: %d%% | shown: %d%% (%s) | VBUS: %s | chg: %s%s",
+             out->voltage, raw_v, soc_gauge, soc_volt, pct, used_gauge ? "gauge" : "voltage",
+             out->vbus_good ? "yes" : "no", out->charging ? "yes" : "no",
+             out->charge_done ? " (done)" : "");
+    return true;
+}
+
+// Legacy wrapper kept for API compatibility.
+void battery_update(battery_tracker_t *tracker, float *out_voltage, float *out_percentage) {
+    battery_status_t st;
+    if (battery_poll(tracker, &st) && st.present && st.percent >= 0) {
+        *out_voltage = st.voltage;
+        *out_percentage = (float)st.percent;
+    } else {
+        *out_voltage = 0.0f;
+        *out_percentage = 0.0f;
+    }
 }

@@ -24,6 +24,8 @@ static bool s_is_connected = false;
 static bool s_wifi_initialized = false;
 static bool s_wifi_enabled = true; // Tracks driver level state
 static int s_reboot_timer = -1;
+static volatile bool s_radio_claimed = false;   // camera owns the radio: no auto-reconnect
+static bool s_radio_was_off = false;
 static httpd_handle_t server = NULL;
 
 #define NVS_NAMESPACE "smartwatch"
@@ -220,7 +222,7 @@ static void wifi_event_handler(void* arg, esp_event_base_t event_base, int32_t e
         } else {
             esp_wifi_sta_enterprise_disable();
         }
-        if (!s_is_ap_mode && s_wifi_enabled) {
+        if (!s_is_ap_mode && s_wifi_enabled && !s_radio_claimed) {
             wifi_config_t conf;
             if (esp_wifi_get_config(WIFI_IF_STA, &conf) == ESP_OK && strlen((char*)conf.sta.ssid) > 0) {
                 ESP_LOGI(TAG, "Connecting to saved network: %s...", (char*)conf.sta.ssid);
@@ -231,7 +233,7 @@ static void wifi_event_handler(void* arg, esp_event_base_t event_base, int32_t e
         }
     } else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED) {
         s_is_connected = false;
-        if (!s_is_ap_mode && s_wifi_enabled) {
+        if (!s_is_ap_mode && s_wifi_enabled && !s_radio_claimed) {
             wifi_config_t conf;
             if (esp_wifi_get_config(WIFI_IF_STA, &conf) == ESP_OK && strlen((char*)conf.sta.ssid) > 0) {
                 esp_wifi_connect();
@@ -319,4 +321,64 @@ void toggle_wifi(void) {
             ESP_LOGE(TAG, "Failed to enable Wi-Fi: %d", err);
         }
     }
+}
+
+/* ==========================================
+ * RADIO OWNERSHIP FOR CAMERA STREAMING
+ * ========================================== */
+esp_err_t wifi_app_radio_acquire(uint8_t channel) {
+    if (!s_wifi_initialized) {
+        ESP_LOGE(TAG, "radio_acquire: Wi-Fi not initialised");
+        return ESP_ERR_INVALID_STATE;
+    }
+    s_radio_claimed = true;            // from now on the event handler will not reconnect
+
+    s_radio_was_off = !s_wifi_enabled;
+    if (s_radio_was_off) {
+        esp_err_t e = esp_wifi_start();    // user had Wi-Fi toggled off; camera still needs the radio
+        if (e != ESP_OK) {
+            ESP_LOGE(TAG, "radio_acquire: esp_wifi_start: %s", esp_err_to_name(e));
+            s_radio_claimed = false;
+            return e;
+        }
+    }
+
+    esp_wifi_disconnect();             // leave the router (its channel != ours)
+    s_is_connected = false;
+
+    esp_err_t err = ESP_FAIL;
+    for (int i = 0; i < 5; i++) {      // disconnect completes asynchronously; retry briefly
+        vTaskDelay(pdMS_TO_TICKS(100));
+        err = esp_wifi_set_channel(channel, WIFI_SECOND_CHAN_NONE);
+        if (err == ESP_OK) break;
+    }
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "radio_acquire: set_channel(%d): %s", channel, esp_err_to_name(err));
+        wifi_app_radio_release();
+        return err;
+    }
+    esp_wifi_set_ps(WIFI_PS_NONE);     // power save would make us miss frames
+
+    uint8_t pri = 0; wifi_second_chan_t sec;
+    esp_wifi_get_channel(&pri, &sec);
+    ESP_LOGI(TAG, "radio acquired for camera, channel %d", pri);
+    return ESP_OK;
+}
+
+void wifi_app_radio_release(void) {
+    if (!s_radio_claimed) return;
+    s_radio_claimed = false;
+    esp_wifi_set_promiscuous(false);
+    esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
+    if (s_radio_was_off) {
+        esp_wifi_stop();               // user had Wi-Fi off: put it back
+        s_radio_was_off = false;
+        ESP_LOGI(TAG, "radio released (Wi-Fi stays off)");
+        return;
+    }
+    wifi_config_t conf;
+    if (!s_is_ap_mode && esp_wifi_get_config(WIFI_IF_STA, &conf) == ESP_OK && strlen((char*)conf.sta.ssid) > 0) {
+        esp_wifi_connect();            // rejoin the saved network
+    }
+    ESP_LOGI(TAG, "radio released");
 }
