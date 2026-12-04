@@ -44,6 +44,11 @@ jobs:
             echo "::group::ERROR SUMMARY - first errors found in the build log"
             grep -n -B3 -A8 -E "FAILED:|error:|fatal error|undefined reference|CMake Error|Failed to resolve|Could not find|dependency solver|ERROR:" "$LOG" | head -200 || true
             echo "::endgroup::"
+            echo "::group::BLE diagnostics"
+            grep -E "^CONFIG_BT_(ENABLED|NIMBLE_ENABLED|NIMBLE_GAP_SERVICE|NIMBLE_GATT_SERVICE)[= ]" sdkconfig 2>/dev/null || echo "(no BT options found in sdkconfig)"
+            grep -n -E "camera_ble|REQUIRES" main/CMakeLists.txt 2>/dev/null || true
+            find build -name "libbt.a" 2>/dev/null | head -1 | xargs -r nm 2>/dev/null | grep -c "ble_svc_gap_device_name_set" || true
+            echo "::endgroup::"
             echo "::error::$1 failed - open the ERROR SUMMARY group above (full log is in the build-log artifact)"
             exit 1
           }
@@ -68,6 +73,19 @@ jobs:
             sed -i 's/\r$//' sdkconfig.defaults
             sed -i 's/CONFIG_\([A-Za-z0-9_]*\) \([-0-9A-Za-z_]*\)/CONFIG_\1=\2/g' sdkconfig.defaults
           fi
+
+          # camera_ble.c uses the NimBLE GAP service (ble_svc_gap_device_name_set).
+          # If the options that build it are off, everything compiles but the final
+          # link fails with "undefined reference to ble_svc_gap_device_name_set".
+          # Later lines override earlier ones, so appending is safe even if they are
+          # already present. (Move these into sdkconfig.defaults to make it permanent.)
+          [ -f sdkconfig.defaults ] && [ -n "$(tail -c1 sdkconfig.defaults)" ] && echo >> sdkconfig.defaults
+          cat >> sdkconfig.defaults <<'EOF'
+          CONFIG_BT_ENABLED=y
+          CONFIG_BT_NIMBLE_ENABLED=y
+          CONFIG_BT_NIMBLE_GAP_SERVICE=y
+          CONFIG_BT_NIMBLE_GATT_SERVICE=y
+          EOF
 
           # Set target chip first to trigger Component Manager downloads.
           # Retried because the component registry download is a common transient failure.
