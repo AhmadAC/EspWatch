@@ -42,7 +42,7 @@ jobs:
           # (the bare "exit code 2" message at the bottom tells you nothing).
           fail_with_summary() {
             echo "::group::ERROR SUMMARY - first errors found in the build log"
-            grep -n -B3 -A8 -E "FAILED:|error:|fatal error|undefined reference|CMake Error|Failed to resolve|Could not find|dependency solver|ERROR:" "$LOG" | head -200 || true
+            grep -n -B3 -A8 -E "FAILED:|error:|Error:|overflow|too small|fatal error|undefined reference|CMake Error|Failed to resolve|Could not find|dependency solver|ERROR:" "$LOG" | head -200 || true
             echo "::endgroup::"
             echo "::group::BLE diagnostics"
             grep -E "^CONFIG_BT_(ENABLED|NIMBLE_ENABLED|NIMBLE_GAP_SERVICE|NIMBLE_GATT_SERVICE)[= ]" sdkconfig 2>/dev/null || echo "(no BT options found in sdkconfig)"
@@ -87,6 +87,9 @@ jobs:
           CONFIG_BT_NIMBLE_GATT_SERVICE=y
           CONFIG_LV_FONT_MONTSERRAT_20=y
           CONFIG_LV_FONT_MONTSERRAT_32=y
+          CONFIG_PARTITION_TABLE_CUSTOM=y
+          CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
+          CONFIG_ESPTOOLPY_FLASHSIZE_8MB=y
           EOF
 
           # Set target chip first to trigger Component Manager downloads.
@@ -101,6 +104,16 @@ jobs:
             sleep 20
           done
           [ "$ok" = "1" ] || fail_with_summary "idf.py set-target"
+
+          # Fail fast if the options this project needs did not make it into sdkconfig
+          # (sdkconfig.defaults is only read when sdkconfig is generated).
+          echo "::group::Effective sdkconfig options"
+          for opt in CONFIG_PARTITION_TABLE_CUSTOM CONFIG_LV_FONT_MONTSERRAT_20 CONFIG_LV_FONT_MONTSERRAT_32 CONFIG_BT_NIMBLE_GAP_SERVICE CONFIG_ESPTOOLPY_FLASHSIZE_8MB; do
+            if grep -q "^$opt=y" sdkconfig; then echo "ok   $opt"; else echo "MISSING $opt"; MISSING=1; fi
+          done
+          grep -E "^CONFIG_PARTITION_TABLE_(CUSTOM_FILENAME|FILENAME)" sdkconfig || true
+          echo "::endgroup::"
+          [ -z "$MISSING" ] || { echo "::error::Required sdkconfig options missing (see group above)"; exit 1; }
 
           # Record exactly which component versions were resolved (unpinned "*" deps
           # can change between runs and break the build).

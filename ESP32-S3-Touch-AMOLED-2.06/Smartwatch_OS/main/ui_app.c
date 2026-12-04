@@ -13,6 +13,7 @@
 #include "freertos/task.h"
 #include <stdio.h>
 #include <stdbool.h>
+#include <string.h>
 #include <stdint.h>
 #include <time.h>
 #include <sys/time.h>
@@ -55,6 +56,8 @@ static lv_obj_t * lbl_wifi_toggle;
 static lv_obj_t * reboot_overlay = NULL;
 lv_obj_t * canvas = NULL;
 static lv_obj_t * lbl_cam_status = NULL;
+static lv_obj_t * lbl_cam_diag = NULL;   // transport diagnostics under the picture
+static lv_obj_t * lbl_cam_mode = NULL;   // "Mode: ALL" button label
 
 void action_open_clock(lv_event_t * e) {
     lv_obj_set_tile(tv, tile_clock, LV_ANIM_ON);
@@ -105,6 +108,12 @@ static void btn_back_settings_cb(lv_event_t * e) {
 static void btn_back_camera_cb(lv_event_t * e) {
     stop_camera_stream();
     lv_obj_set_tile(tv, tile_launcher, LV_ANIM_ON);
+}
+
+static void btn_cam_mode_cb(lv_event_t * e) {
+    // Cycles ALL -> Wi-Fi raw -> ESP-NOW -> BLE; applied live by the camera task
+    uint8_t m = camera_cycle_transports();
+    if (lbl_cam_mode) lv_label_set_text_fmt(lbl_cam_mode, "Mode: %s", camera_transports_name(m));
 }
 
 static void btn_back_tools_cb(lv_event_t * e) {
@@ -326,7 +335,8 @@ static void hardware_poll_timer_cb(lv_timer_t * timer) {
     
     if (lbl_wifi) lv_label_set_text(lbl_wifi, get_wifi_connected_status() ? LV_SYMBOL_WIFI : "");
 
-    // Check camera connection status to show/hide loading label
+    // Camera tile: connection state, diagnostics, frame rendering.
+    // (reassembly + JPEG decode live in camera_recv.c)
     if (is_camera_connected()) {
         if (lbl_cam_status && !lv_obj_has_flag(lbl_cam_status, LV_OBJ_FLAG_HIDDEN)) {
             lv_obj_add_flag(lbl_cam_status, LV_OBJ_FLAG_HIDDEN);
@@ -344,27 +354,23 @@ static void hardware_poll_timer_cb(lv_timer_t * timer) {
         }
     }
 
-    // Real-Time Camera MJPEG rendering engine (safe main loop update context)
-    if (new_frame_ready && canvas != NULL && is_camera_connected()) {
-        new_frame_ready = false;
-        if (bsp_display_lock(100)) {
-            JDEC jd;
-            jpeg_decode_t dec = {
-                .data = latest_frame_buffer,
-                .len = latest_frame_len,
-                .offset = 0,
-                .out_buf = (canvas_buffer != NULL) ? (uint16_t *)canvas_buffer : NULL,
-                .out_width = CAM_WIDTH
-            };
-            
-            uint8_t *work_buf = malloc(3100);
-            if (work_buf) {
-                if (jd_prepare(&jd, jpg_input_func, work_buf, 3100, &dec) == JDR_OK) {
-                    jd_decomp(&jd, jpg_output_func, 0);
-                    lv_obj_invalidate(canvas);
-                }
-                free(work_buf);
+    if (lbl_cam_diag) {
+        static int cam_diag_div = 0;
+        static char cam_diag_last[384];
+        if (++cam_diag_div >= 10) {                       // ~2x per second, only redraw on change
+            cam_diag_div = 0;
+            const char *d = camera_diag_text();
+            if (strcmp(d, cam_diag_last) != 0) {
+                strncpy(cam_diag_last, d, sizeof(cam_diag_last) - 1);
+                cam_diag_last[sizeof(cam_diag_last) - 1] = '\0';
+                lv_label_set_text(lbl_cam_diag, cam_diag_last);
             }
+        }
+    }
+
+    if (canvas != NULL && new_frame_ready) {
+        if (bsp_display_lock(100)) {
+            if (camera_render_frame()) lv_obj_invalidate(canvas);
             bsp_display_unlock();
         }
     }
@@ -513,6 +519,22 @@ void build_ui(void) {
     }
     lv_canvas_set_buffer(canvas, canvas_buffer, CAM_WIDTH, CAM_HEIGHT, LV_COLOR_FORMAT_RGB565);
     lv_obj_align(canvas, LV_ALIGN_CENTER, 0, -40);
+
+    lbl_cam_diag = lv_label_create(tile_camera);
+    lv_obj_set_width(lbl_cam_diag, 380);
+    lv_obj_set_style_text_font(lbl_cam_diag, &lv_font_montserrat_14, 0);
+    lv_obj_set_style_text_color(lbl_cam_diag, lv_color_make(170, 170, 170), 0);
+    lv_obj_set_style_text_align(lbl_cam_diag, LV_TEXT_ALIGN_CENTER, 0);
+    lv_label_set_text(lbl_cam_diag, "");
+    lv_obj_align(lbl_cam_diag, LV_ALIGN_BOTTOM_MID, 0, -80);
+
+    lv_obj_t * btn_cam_mode = lv_button_create(tile_camera);
+    lv_obj_set_size(btn_cam_mode, 200, 40);
+    lv_obj_align(btn_cam_mode, LV_ALIGN_TOP_MID, 0, 42);
+    lbl_cam_mode = lv_label_create(btn_cam_mode);
+    lv_label_set_text_fmt(lbl_cam_mode, "Mode: %s", camera_transports_name(camera_get_transports()));
+    lv_obj_center(lbl_cam_mode);
+    lv_obj_add_event_cb(btn_cam_mode, btn_cam_mode_cb, LV_EVENT_CLICKED, NULL);
 
     lv_obj_t * btn_capture = lv_button_create(tile_camera);
     lv_obj_set_size(btn_capture, 120, 50);

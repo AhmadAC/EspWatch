@@ -80,6 +80,7 @@ static struct { uint8_t flags; uint8_t legacy_mac[6]; uint8_t robot_mac[6]; } s_
 static uint8_t s_cam_mac[6];
 static bool    s_cam_known = false;
 static uint32_t s_hs_legacy_cnt = 0, s_hs_robot_cnt = 0;
+static uint8_t  s_xp_sent = 0xFF;      // last transport mask announced to the camera (0xFF = none yet)
 
 typedef struct {
     char    message[16];
@@ -325,6 +326,7 @@ static void esp_now_recv_cb(const esp_now_recv_info_t *info, const uint8_t *data
     (void)info;
     if (len <= 0) return;
     if (len > 12 && data[0] == 'C' && data[1] == 'V') {
+        if (!s_x[XI_NOW].r.buf) return;          // ESP-NOW video not selected
         s_x[XI_NOW].pkts++;
         handle_v2(XI_NOW, data, (uint32_t)len);
         return;
@@ -379,6 +381,7 @@ static void now_disable(void)
     esp_now_unregister_recv_cb();
     esp_now_deinit();
     s_cam_known = false;
+    s_xp_sent = 0xFF;
     s_now_on = false;
 }
 
@@ -395,6 +398,7 @@ static void service_handshakes(void)
         ESP_LOGI(TAG, "camera answered (pyCAM_ACK); requesting stream");
         ensure_peer(lm);
         memcpy(s_cam_mac, lm, 6); s_cam_known = true; s_hs_legacy_cnt++;
+        s_xp_sent = 0xFF;                // announce the transport mask on the next tick
         const char *start = "pyCAM_STR_1";
         esp_now_send(lm, (const uint8_t *)start, strlen(start));
     }
@@ -408,6 +412,17 @@ static void service_handshakes(void)
         esp_now_send(rm, (const uint8_t *)&reply, sizeof(reply));
         s_hs_robot_cnt++;
     }
+}
+
+// Tell the camera which transports to stream on: "pyCAM_XP_<mask>", mask 1=raw 2=ESP-NOW 4=BLE.
+// (BLE needs no announcement: the camera streams while the watch is subscribed.)
+static void send_transport_request(void)
+{
+    if (!s_now_on || !s_cam_known) return;
+    char msg[16];
+    uint8_t m = s_want_mask & CAM_XPORT_ALL;
+    int n = snprintf(msg, sizeof(msg), "pyCAM_XP_%u", (unsigned)m);
+    if (esp_now_send(s_cam_mac, (const uint8_t *)msg, (size_t)n) == ESP_OK) s_xp_sent = m;
 }
 
 static void send_discovery(void)
@@ -444,7 +459,10 @@ static void reconcile(uint8_t mask)
     if (mask && !alloc_shared_bufs()) mask = 0;
 
     bool want_raw = (mask & CAM_XPORT_WIFI_RAW) && alloc_xport_buf(XI_RAW);
-    bool want_now = (mask & CAM_XPORT_ESPNOW)   && alloc_xport_buf(XI_NOW);
+    bool want_now_video = (mask & CAM_XPORT_ESPNOW) && alloc_xport_buf(XI_NOW);
+    // ESP-NOW also carries the discovery/start handshake the camera needs before it
+    // streams raw Wi-Fi frames, so it stays on whenever raw OR ESP-NOW is selected.
+    bool want_now = want_raw || want_now_video;
     bool want_ble = (mask & CAM_XPORT_BLE) && camera_ble_available() && alloc_xport_buf(XI_BLE);
 
     // tear down what is no longer wanted
@@ -495,10 +513,12 @@ static void cam_task(void *arg)
         // look for a camera until frames flow; also re-handshake if the link died
         tick++;
         if ((tick & 1) == 0 && !is_camera_connected()) send_discovery();
+        if (s_cam_known && s_xp_sent != (s_want_mask & CAM_XPORT_ALL)) send_transport_request();
 
         uint32_t t = now_ms();
         if (t - last_log > 5000) {
             last_log = t;
+            s_xp_sent = 0xFF;            // refresh the camera's transport mask every 5 s in case it was missed
             ESP_LOGI(TAG, "raw seen=%u pkts=%u fr=%u | now pkts=%u fr=%u | ble pkts=%u fr=%u | decode_err=%u",
                      (unsigned)s_raw_seen, (unsigned)s_x[XI_RAW].pkts, (unsigned)s_x[XI_RAW].frames,
                      (unsigned)s_x[XI_NOW].pkts, (unsigned)s_x[XI_NOW].frames,
@@ -583,7 +603,7 @@ const char *camera_diag_text(void)
     if (m & CAM_XPORT_WIFI_RAW)
         n += snprintf(b + n, sizeof(b) - n, "Wi-Fi raw: heard %u, ours %u, frames %u\n",
                       (unsigned)s_raw_seen, (unsigned)s_x[XI_RAW].pkts, (unsigned)s_x[XI_RAW].frames);
-    if (m & CAM_XPORT_ESPNOW)
+    if (m & (CAM_XPORT_ESPNOW | CAM_XPORT_WIFI_RAW))
         n += snprintf(b + n, sizeof(b) - n, "ESP-NOW: pkts %u, frames %u, hs %u/%u\n",
                       (unsigned)s_x[XI_NOW].pkts, (unsigned)s_x[XI_NOW].frames,
                       (unsigned)s_hs_legacy_cnt, (unsigned)s_hs_robot_cnt);
